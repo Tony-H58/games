@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>爬格子尋寶</title>
+<style>
+  html,body{margin:0;height:100%;background:#1f2a44;color:#fff;font-family:system-ui,-apple-system,"PingFang TC","Noto Sans TC",sans-serif;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+  #app{max-width:520px;margin:0 auto;height:100%;display:flex;flex-direction:column}
+  #hud{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px;padding:8px 10px 4px;font-size:11px;color:#c9d3ea;text-align:center}
+  #hud b{display:block;font-size:18px;color:#ffd166;line-height:1.2}
+  #wrap{position:relative;flex:1;min-height:0;display:flex;justify-content:center;align-items:center}
+  canvas{display:block;touch-action:none;border-radius:14px}
+  #bar{display:flex;gap:10px;padding:6px 12px 14px}
+  #bar button{flex:1;height:54px;border:0;border-radius:14px;font-size:15px;font-weight:800;color:#fff;background:#3b4a72;box-shadow:0 4px 0 #222c46}
+  #bar button:disabled{opacity:.4}
+  #tip{font-size:13px;color:#e6ecff;text-align:center;padding:0 10px 2px;min-height:18px}
+  .ov{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:5;background:#0007}
+  .box{background:#26324ff5;border:2px solid #6f86c7;border-radius:16px;padding:16px;width:min(330px,90%);text-align:center;max-height:94%;overflow:auto}
+  .box h2{margin:0 0 6px;font-size:26px;color:#ffd166}
+  .box p{font-size:13px;line-height:1.75;margin:6px 0 10px;text-align:left}
+  .go{width:100%;background:#e0803a;color:#fff;border:0;border-radius:12px;padding:13px;font-size:17px;font-weight:800;margin-top:8px}
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:8px 0}
+  .stats div{background:#0005;border-radius:10px;padding:7px;font-size:11px}
+  .stats b{display:block;font-size:18px;color:#ffd166}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="hud">
+    <div>關卡<b id="hLv">1/10</b></div>
+    <div>生命<b id="hLife">❤️❤️❤️</b></div>
+    <div>時間<b id="hTime">3.0</b></div>
+    <div>分數<b id="hScore">0</b></div>
+  </div>
+  <div id="tip">看清楚路線，點上面的起點！</div>
+  <div id="wrap">
+    <canvas id="c"></canvas>
+    <div class="ov" id="menu"><div class="box">
+      <h2>🪜 爬格子尋寶</h2>
+      <p>從上面的起點往下走，<b>碰到橫線就一定要轉彎</b>，走到橫線另一頭再繼續往下。<br>
+      🏆 底下只有一格是<b>寶藏</b>，看清楚路線，點出能走到寶藏的起點！<br>
+      ⏱️ 每關<b>只能考慮 3 秒</b>，時間一到就要出發，越快出發分數越高！<br>
+      ❤️ 猜錯扣一顆愛心，3 顆用完就結束。<br>
+      👀 卡關可以按<b>提示</b>偷看一條路線（會扣分）。<br>
+      ✨ 第 7 關起有些橫線會<b>隱形</b>，只會偶爾閃一下，要記住！</p>
+      <div style="font-size:12px;color:#c9d3ea">最高分：<b id="best" style="color:#ffd166">0</b></div>
+      <button class="go" id="start">開始挑戰</button>
+    </div></div>
+    <div class="ov" id="over" hidden><div class="box">
+      <h2 id="oTitle"></h2>
+      <div id="oMsg" style="font-size:13px"></div>
+      <div class="stats" id="oStats"></div>
+      <button class="go" id="again">再玩一次</button>
+    </div></div>
+  </div>
+  <div id="bar">
+    <button id="bHint">👀 提示（-50 分）</button>
+    <button id="bFlash">✨ 再閃一次</button>
+  </div>
+</div>
+<script>
+const W = 400, H = 600;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let SC = 1;
+function fit() {
+  const wr = document.getElementById('wrap'), dpr = Math.min(3, window.devicePixelRatio || 1);
+  const s = Math.min(wr.clientWidth / W, wr.clientHeight / H);
+  cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
+  cv.width = Math.round(W * s * dpr); cv.height = Math.round(H * s * dpr); SC = s * dpr;
+}
+window.addEventListener('resize', fit); fit();
+const rnd = (a, b) => a + Math.random() * (b - a), clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/* ===== 音效 ===== */
+let AC = null;
+function initAudio() { try { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } catch (e) {} }
+function tone(f, d, v = .1, type = 'triangle', f2) { if (!AC) return; try { const o = AC.createOscillator(), g = AC.createGain(); o.type = type; o.frequency.setValueAtTime(f, AC.currentTime);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, AC.currentTime + d);
+  g.gain.setValueAtTime(v, AC.currentTime); g.gain.exponentialRampToValueAtTime(.001, AC.currentTime + d); o.connect(g); g.connect(AC.destination); o.start(); o.stop(AC.currentTime + d); } catch (e) {} }
+const buzz = ms => { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) {} };
+const sfx = { turn: () => tone(rnd(700, 900), .06, .06), win: () => [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, .18, .1), i * 110)),
+  boom: () => { tone(120, .5, .2, 'sawtooth', 40); }, tick: () => tone(1200, .04, .04, 'square'), hint: () => tone(440, .2, .06, 'sine', 880) };
+
+/* ===== 關卡設定 ===== */
+const LV = [ // 路線數, 橫線排數, 秒數, 隱形橫線比例, 橫線密度, 每段最少橫線（從易到難）
+  [5, 4, 3, 0, .28, 1], [5, 5, 3, 0, .3, 1], [6, 6, 3, 0, .32, 1], [6, 8, 3, 0, .34, 1], [7, 9, 3, 0, .36, 1],
+  [7, 11, 3, 0, .38, 2], [8, 13, 3, .2, .4, 2], [8, 15, 3, .25, .42, 2], [9, 17, 3, .3, .44, 2], [10, 19, 3, .4, .45, 2]];   // 每關只能考慮 3 秒
+const TOP = 92, BOT = 492, LABELS = 'ABCDEFGHIJ';
+const COLORS = ['#ff6b6b', '#ffa94d', '#ffd43b', '#69db7c', '#38d9a9', '#4dabf7', '#748ffc', '#da77f2', '#f783ac', '#a9e34b'];
+let state = 'menu', lv = 0, lives = 3, score = 0, timeLeft = 0, t = 0;
+let N, rungs, prizes, answer, colX, runner = null, trails = [], hintUsed = false, flashT = 0, flashCd = 0, msg = null, solved = 0, wrongs = 0, pressed = -1;
+let best = 0; try { best = +localStorage.getItem('ladderBest') || 0; } catch (e) {}
+document.getElementById('best').textContent = best;
+
+function genLevel() {
+  const [n, rows, sec, hid, dens, minR] = LV[lv];
+  N = n; colX = []; const m = 38, gap = (W - m * 2) / (n - 1);
+  for (let i = 0; i < n; i++) colX.push(m + i * gap);
+  rungs = [];
+  const rowH = (BOT - TOP - 30) / rows;
+  for (let r = 0; r < rows; r++) {
+    let prev = -2;
+    for (let g = 0; g < n - 1; g++) {
+      if (g === prev + 1) continue;            // 同一排相鄰兩條不能接在一起
+      if (Math.random() < dens) { rungs.push({ g, y: TOP + 20 + r * rowH + rnd(-rowH * .28, rowH * .28), hidden: Math.random() < hid }); prev = g; }
+    }
+  }
+  // 每條間隙至少 2 條橫線，路線才夠亂
+  for (let g = 0; g < n - 1; g++) while (rungs.filter(r => r.g === g).length < minR) {
+    const y = rnd(TOP + 20, BOT - 20);
+    if (!rungs.some(r => Math.abs(r.y - y) < 14 && Math.abs(r.g - g) <= 1)) rungs.push({ g, y, hidden: Math.random() < hid });
+  }
+  rungs.sort((a, b) => a.y - b.y);
+  // 共用同一條直線的橫線不能靠太近（避免看起來接在一起）
+  const keep = [];
+  for (const r of rungs) if (!keep.some(k => Math.abs(k.g - r.g) <= 1 && Math.abs(k.y - r.y) < 13)) keep.push(r);
+  rungs = keep;
+  // 底下的獎品：一個寶藏，其餘炸彈或空格
+  const tre = Math.floor(Math.random() * n);
+  prizes = Array.from({ length: n }, (_, i) => i === tre ? 'gold' : Math.random() < .55 ? 'bomb' : 'none');
+  answer = [...Array(n).keys()].find(s => endOf(s) === tre);
+  timeLeft = sec; hintUsed = false; trails = []; runner = null; pressed = -1;
+  flashT = hid ? 1.2 : 0; flashCd = 0;   // 開場先讓隱形橫線閃 1.2 秒
+  state = 'look';
+  document.getElementById('tip').textContent = hid ? '隱形橫線只閃一下，3 秒內出發！' : '3 秒內選好起點出發！';
+  hud();
+}
+function walk(s) {   // 回傳路線點
+  let c = s, y = TOP; const pts = [[colX[c], TOP]];
+  for (const r of rungs) {
+    if (r.g === c) { pts.push([colX[c], r.y]); c++; pts.push([colX[c], r.y]); }
+    else if (r.g === c - 1) { pts.push([colX[c], r.y]); c--; pts.push([colX[c], r.y]); }
+  }
+  pts.push([colX[c], BOT]); return { pts, end: c };
+}
+const endOf = s => walk(s).end;
+function hud() {
+  document.getElementById('hLv').textContent = `${lv + 1}/10`;
+  document.getElementById('hLife').textContent = '❤️'.repeat(lives) + '🤍'.repeat(3 - lives);
+  document.getElementById('hTime').textContent = Math.max(0, timeLeft).toFixed(1);
+  document.getElementById('hScore').textContent = score;
+  document.getElementById('bHint').disabled = state !== 'look' || hintUsed;
+  document.getElementById('bFlash').disabled = state !== 'look' || !LV[lv][3] || flashCd > 0;
+  document.getElementById('bFlash').textContent = flashCd > 0 ? `✨ 再閃一次（${Math.ceil(flashCd)}）` : '✨ 再閃一次';
+}
+function startGame() { initAudio(); lv = 0; lives = 3; score = 0; solved = 0; wrongs = 0;
+  document.getElementById('menu').hidden = true; document.getElementById('over').hidden = true; genLevel(); }
+
+/* ===== 走路動畫 ===== */
+function startRun(s, kind) {
+  const w = walk(s); runner = { s, pts: w.pts, end: w.end, seg: 0, k: 0, kind, col: COLORS[s % 10], speed: kind === 'hint' ? 520 : 330 };
+  if (kind === 'pick') { state = 'run'; pressed = s; }
+  hud();
+}
+function stepRunner(dt) {
+  const r = runner; if (!r) return;
+  let mv = r.speed * dt;
+  while (mv > 0 && r.seg < r.pts.length - 1) {
+    const [x0, y0] = r.pts[r.seg], [x1, y1] = r.pts[r.seg + 1], L = Math.hypot(x1 - x0, y1 - y0) || .001, rem = L * (1 - r.k);
+    if (mv >= rem) { mv -= rem; r.seg++; r.k = 0; if (y0 === y1 && r.kind === 'pick') sfx.turn(); }
+    else { r.k += mv / L; mv = 0; }
+  }
+  if (r.seg >= r.pts.length - 1) { trails.push({ pts: r.pts, col: r.col, kind: r.kind, t: r.kind === 'hint' ? 2.2 : 99 }); runner = null; finish(r); }
+}
+function runnerPos(r) { if (r.seg >= r.pts.length - 1) return r.pts[r.pts.length - 1]; const [x0, y0] = r.pts[r.seg], [x1, y1] = r.pts[r.seg + 1]; return [x0 + (x1 - x0) * r.k, y0 + (y1 - y0) * r.k]; }
+function finish(r) {
+  if (r.kind === 'hint') { hud(); return; }
+  const p = prizes[r.end];
+  if (p === 'gold') {
+    solved++; const add = Math.round((100 + timeLeft * 60 + (hintUsed ? 0 : 50)) * (1 + lv * .15));
+    score += add; sfx.win(); buzz([40, 30, 40]); msg = { s: `🎉 找到寶藏！+${add}`, col: '#ffd166', t: 1.8 }; state = 'result';
+    setTimeout(() => { if (lv === 9) end(true); else { lv++; genLevel(); } }, 1900);
+  } else {
+    wrongs++; lives--; sfx.boom(); buzz(p === 'bomb' ? [100, 40, 100] : 80);
+    msg = { s: p === 'bomb' ? '💥 踩到炸彈了！' : '😢 是空的…', col: '#ff8787', t: 2.2 }; state = 'result';
+    setTimeout(() => { if (lives <= 0) end(false); else genLevel(); }, 2000);
+  }
+  hud();
+}
+function timeUp() {
+  wrongs++; lives--; sfx.boom(); msg = { s: '⏰ 3 秒到了，沒出發！', col: '#ff8787', t: 2 }; state = 'result';
+  setTimeout(() => { if (lives <= 0) end(false); else genLevel(); }, 1800); hud();
+}
+function end(win) {
+  state = 'over'; if (score > best) { best = score; try { localStorage.setItem('ladderBest', best); } catch (e) {} }
+  document.getElementById('oTitle').textContent = win ? '🏆 全部破關！' : '💔 挑戰結束';
+  document.getElementById('oMsg').textContent = win ? '10 關寶藏全部找到，眼力超強！' : `停在第 ${lv + 1} 關`;
+  document.getElementById('oStats').innerHTML = `<div>分數<b>${score}</b></div><div>最高分<b>${best}</b></div><div>找到寶藏<b>${solved}</b></div><div>走錯<b>${wrongs}</b></div>`;
+  document.getElementById('over').hidden = false; hud();
+}
+
+/* ===== 輸入 ===== */
+cv.addEventListener('pointerdown', e => {
+  initAudio(); if (state !== 'look') return;
+  const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * W, y = (e.clientY - r.top) / r.height * H;
+  if (y > TOP + 40) return;
+  let bi = -1, bd = 30; colX.forEach((cx, i) => { const d = Math.abs(cx - x); if (d < bd) { bd = d; bi = i; } });
+  if (bi >= 0) { trails = trails.filter(t => t.kind !== 'hint'); startRun(bi, 'pick'); tone(600, .08, .08); }
+});
+document.getElementById('bHint').onclick = () => { if (state !== 'look' || hintUsed) return; hintUsed = true; score = Math.max(0, score - 50);
+  // 偷看一條「不是答案」的路線，或在高關卡有機會看到答案
+  const others = [...Array(N).keys()].filter(i => i !== answer), s = Math.random() < .35 ? answer : others[Math.floor(Math.random() * others.length)];
+  sfx.hint(); startRun(s, 'hint'); };
+document.getElementById('bFlash').onclick = () => { if (state !== 'look' || flashCd > 0) return; flashT = 1; flashCd = 6; score = Math.max(0, score - 10); hud(); };
+document.getElementById('start').onclick = startGame; document.getElementById('again').onclick = startGame;
+
+/* ===== 更新 ===== */
+let lastTick = 0;
+function update(dt) {
+  t += dt;
+  if (state === 'look') {
+    timeLeft -= dt; if (Math.ceil(timeLeft) !== lastTick) { lastTick = Math.ceil(timeLeft); if (timeLeft > 0) sfx.tick(); }
+    document.getElementById('hTime').textContent = Math.max(0, timeLeft).toFixed(1);
+    if (timeLeft <= 0) timeUp();
+    if (LV[lv][3] && flashT <= 0 && Math.random() < dt * .18) flashT = .5;   // 隱形橫線偶爾自己閃一下
+  }
+  if (flashT > 0) flashT -= dt; if (flashCd > 0) { flashCd -= dt; if (flashCd <= 0) hud(); }
+  if (runner) stepRunner(dt);
+  for (const tr of trails) if (tr.kind === 'hint') tr.t -= dt; trails = trails.filter(tr => tr.t > 0);
+  if (msg) { msg.t -= dt; if (msg.t <= 0) msg = null; }
+}
+
+/* ===== 繪圖 ===== */
+const paper = document.createElement('canvas'); paper.width = W * 2; paper.height = H * 2;
+(() => { const g = paper.getContext('2d'); g.scale(2, 2);
+  const bg = g.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, '#fbf7ec'); bg.addColorStop(1, '#efe6d2'); g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  g.strokeStyle = 'rgba(120,160,200,.18)'; g.lineWidth = 1; for (let y = 24; y < H; y += 24) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  g.strokeStyle = 'rgba(220,90,90,.25)'; g.beginPath(); g.moveTo(22, 0); g.lineTo(22, H); g.stroke();
+  for (let i = 0; i < 1500; i++) { g.fillStyle = `rgba(120,100,70,${Math.random() * .05})`; g.fillRect(Math.random() * W, Math.random() * H, 1.2, 1.2); }
+})();
+function pen(x0, y0, x1, y1, w, col) {   // 手繪感的筆劃
+  ctx.strokeStyle = col; ctx.lineWidth = w; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x0, y0); const mx = (x0 + x1) / 2 + (y0 === y1 ? 0 : .8), my = (y0 + y1) / 2 + (y0 === y1 ? .8 : 0); ctx.quadraticCurveTo(mx, my, x1, y1); ctx.stroke();
+}
+function drawPrize(x, y, p, open) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = 'rgba(0,0,0,.12)'; ctx.beginPath(); ctx.ellipse(0, 22, 17, 4, 0, 0, 7); ctx.fill();
+  const bx = ctx.createLinearGradient(0, -16, 0, 20); bx.addColorStop(0, '#ffffff'); bx.addColorStop(1, '#e4dccb');
+  ctx.fillStyle = bx; ctx.strokeStyle = '#b9ab8c'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.roundRect(-17, -16, 34, 36, 8); ctx.fill(); ctx.stroke();
+  ctx.font = '22px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(p === 'gold' ? '🏆' : p === 'bomb' ? '💣' : '·', 0, 3);
+  if (p === 'gold') { ctx.strokeStyle = `rgba(255,190,40,${.5 + Math.sin(t * 5) * .3})`; ctx.lineWidth = 3; ctx.beginPath(); ctx.roundRect(-19, -18, 38, 40, 9); ctx.stroke(); }
+  ctx.restore();
+}
+function drawTrail(pts, col, a, w = 7) {
+  ctx.save(); ctx.globalAlpha = a; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.strokeStyle = col; ctx.lineWidth = w + 6; ctx.globalAlpha = a * .25; ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
+  ctx.globalAlpha = a; ctx.lineWidth = w; ctx.stroke(); ctx.restore();
+}
+function draw() {
+  ctx.setTransform(SC, 0, 0, SC, 0, 0); ctx.drawImage(paper, 0, 0, W, H);
+  if (!colX) return;
+  const hidVisible = flashT > 0 || state !== 'look';
+  // 直線
+  for (let i = 0; i < N; i++) pen(colX[i], TOP, colX[i], BOT, 3, '#2d2d35');
+  // 橫線
+  for (const r of rungs) {
+    if (r.hidden && !hidVisible) { ctx.setLineDash([2, 7]); pen(colX[r.g] + 6, r.y, colX[r.g + 1] - 6, r.y, 1, 'rgba(45,45,53,.0)'); ctx.setLineDash([]); continue; }
+    pen(colX[r.g], r.y, colX[r.g + 1], r.y, 3, r.hidden ? (state === 'look' ? '#8e44ad' : '#2d2d35') : '#2d2d35');
+  }
+  // 走過的路線
+  for (const tr of trails) drawTrail(tr.pts, tr.kind === 'show' ? '#2fbf71' : tr.col, tr.kind === 'hint' ? Math.min(1, tr.t) * .8 : .85);
+  if (runner) { const done = runner.pts.slice(0, runner.seg + 1).concat([runnerPos(runner)]); drawTrail(done, runner.kind === 'show' ? '#2fbf71' : runner.col, .9); }
+  // 起點
+  for (let i = 0; i < N; i++) {
+    const x = colX[i], y = TOP - 30, col = COLORS[i], on = pressed === i;
+    ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.beginPath(); ctx.ellipse(x, y + 20, 15, 4, 0, 0, 7); ctx.fill();
+    const g = ctx.createRadialGradient(x - 5, y - 6, 2, x, y, 20); g.addColorStop(0, '#fff'); g.addColorStop(.35, col); g.addColorStop(1, shade(col));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, on ? 18 : 16, 0, 7); ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = `900 ${N > 8 ? 15 : 17}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.strokeText(LABELS[i], x, y + 1); ctx.fillText(LABELS[i], x, y + 1);
+    if (state === 'look' && Math.sin(t * 4 + i) > .7) { ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 20, 0, 7); ctx.stroke(); }
+  }
+  // 獎品
+  for (let i = 0; i < N; i++) drawPrize(colX[i], BOT + 30, prizes[i]);
+  // 小人
+  if (runner) { const [x, y] = runnerPos(runner), bob = Math.sin(t * 20) * 1.5;
+    ctx.fillStyle = 'rgba(0,0,0,.2)'; ctx.beginPath(); ctx.ellipse(x, y + 12, 9, 3, 0, 0, 7); ctx.fill();
+    const g = ctx.createRadialGradient(x - 4, y - 5 + bob, 2, x, y + bob, 13); g.addColorStop(0, '#fff'); g.addColorStop(.4, runner.kind === 'show' ? '#2fbf71' : runner.col); g.addColorStop(1, shade(runner.kind === 'show' ? '#2fbf71' : runner.col));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y + bob, 11, 0, 7); ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,.4)'; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(x - 3.5, y - 2 + bob, 1.6, 0, 7); ctx.arc(x + 3.5, y - 2 + bob, 1.6, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#222'; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.arc(x, y + 1 + bob, 3.5, .3, 2.8); ctx.stroke(); }
+  // 時間快到
+  if (state === 'look' && timeLeft < 1.5) { ctx.strokeStyle = `rgba(255,80,80,${.4 + Math.sin(t * 10) * .3})`; ctx.lineWidth = 6; ctx.strokeRect(3, 3, W - 6, H - 6); }
+  if (state === 'look') { const k = timeLeft - Math.floor(timeLeft); ctx.globalAlpha = .1 + k * .12; ctx.fillStyle = timeLeft < 1 ? '#e03131' : '#1f2a44';
+    ctx.font = `900 ${120 + (1 - k) * 30}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(Math.ceil(timeLeft), W / 2, (TOP + BOT) / 2); ctx.globalAlpha = 1; }
+  if (state === 'look' && LV[lv][3] && flashT > 0) { ctx.fillStyle = 'rgba(142,68,173,.85)'; ctx.font = 'bold 14px system-ui'; ctx.textAlign = 'center'; ctx.fillText('✨ 隱形橫線現身中！', W / 2, 20); }
+  if (msg) { ctx.globalAlpha = Math.min(1, msg.t * 2); ctx.fillStyle = 'rgba(30,40,70,.85)'; ctx.beginPath(); ctx.roundRect(W / 2 - 130, H / 2 - 30, 260, 56, 14); ctx.fill();
+    ctx.fillStyle = msg.col; ctx.font = '900 22px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(msg.s, W / 2, H / 2 - 2); ctx.globalAlpha = 1; }
+}
+function shade(hex) { const n = parseInt(hex.slice(1), 16), f = c => Math.round(c * .55); return `rgb(${f(n >> 16)},${f((n >> 8) & 255)},${f(n & 255)})`; }
+
+let last = performance.now();
+function loop(now) { const dt = Math.min(.05, (now - last) / 1000); last = now; update(dt); draw(); requestAnimationFrame(loop); }
+lv = 0; genLevel(); state = 'menu'; requestAnimationFrame(loop);
+
+window.__ld = { get state() { return state; }, get answer() { return answer; }, get lv() { return lv; }, get lives() { return lives; }, get score() { return score; },
+  get N() { return N; }, get prizes() { return prizes; }, get rungs() { return rungs; }, walk, startGame, pick: i => { if (state === 'look') startRun(i, 'pick'); } };
+</script>
+</body>
+</html>
