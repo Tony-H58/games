@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模擬城市</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #243024; font-family: "Microsoft JhengHei", sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  canvas.drag { cursor: grabbing; }
+  .panel { position: fixed; background: rgba(20,26,36,.88); color: #f2f4f8; border-radius: 12px; padding: 12px 14px; font-size: 16px; }
+  #ctrl { top: 12px; left: 12px; width: 250px; max-height: calc(100% - 24px); overflow: auto; }
+  #ctrl h1 { font-size: 19px; display: flex; justify-content: space-between; align-items: center; }
+  #body { margin-top: 10px; }
+  .row { display: flex; gap: 6px; margin-bottom: 10px; }
+  button { flex: 1; background: #3a465c; color: #fff; border: 0; border-radius: 8px; padding: 7px 4px; font: inherit; cursor: pointer; }
+  button:hover { background: #4b5a76; }
+  button.on { background: #2f7de1; }
+  h1 button { flex: 0 0 32px; padding: 2px; }
+  #pause { flex: 2; white-space: nowrap; }
+  label { display: block; margin-top: 6px; }
+  label span { float: right; font-weight: bold; }
+  input[type=range] { width: 100%; }
+  #hint { margin-top: 8px; color: #c3cad6; line-height: 1.5; }
+  #info { right: 12px; bottom: 12px; min-width: 210px; display: none; line-height: 1.7; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="ctrl" class="panel">
+  <h1>🏙️ 模擬城市 <button id="fold" title="收合">－</button></h1>
+  <div id="body">
+    <div style="margin-bottom:8px">🕒 <b id="clock">08:00</b></div>
+    <div class="row">
+      <button id="pause">⏸ 暫停</button>
+      <button data-speed="1" class="on">1x</button>
+      <button data-speed="2">2x</button>
+      <button data-speed="4">4x</button>
+    </div>
+    <div class="row">
+      <button id="night">🌙 切換日夜</button>
+      <button id="fit">🔍 全景</button>
+    </div>
+    <label>🚶 行人 <span id="nP"></span><input id="sP" type="range" min="0" max="300" value="120"></label>
+    <label>🚗 車輛 <span id="nC"></span><input id="sC" type="range" min="0" max="90" value="40"></label>
+    <label>⛵ 船隻 <span id="nB"></span><input id="sB" type="range" min="0" max="14" value="6"></label>
+    <div id="hint">滾輪縮放、拖曳移動<br>點人、車、船可跟拍</div>
+  </div>
+</div>
+<div id="info" class="panel"></div>
+
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+
+const W = 1640, H = 1160;
+const XS = [140, 500, 860, 1220, 1500];   // 直向道路中心
+const YS = [120, 380, 800, 1040];         // 橫向道路中心
+const RIVER = { top: 510, bottom: 670 };
+const BRIDGES = [0, 2, 4];                // 哪些直向道路有橋
+const ROAD = 28, WALK = 38, EDGE = 46, LANE = 13;
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+/* ---------- 路網 ---------- */
+function hasLink(i, j, i2, j2) {
+  if (i2 < 0 || j2 < 0 || i2 >= XS.length || j2 >= YS.length) return false;
+  if (i === i2 && Math.min(j, j2) === 1 && Math.max(j, j2) === 2) return BRIDGES.includes(i);
+  return true;
+}
+function neighbors(i, j) {
+  return [[i+1,j],[i-1,j],[i,j+1],[i,j-1]].filter(([a,b]) => hasLink(i, j, a, b));
+}
+
+/* ---------- 紅綠燈 ---------- */
+const CYCLE = 16;
+let simTime = 0;
+const hasLight = (i, j) => neighbors(i, j).length >= 3;
+const phaseTime = (i, j) => (simTime + (i * 3.7 + j * 5.3)) % CYCLE;
+// axis: 'h' = 東西向, 'v' = 南北向
+function light(i, j, axis) {
+  if (!hasLight(i, j)) return 'g';
+  let t = phaseTime(i, j);
+  if (axis === 'h') t = (t + CYCLE / 2) % CYCLE;
+  if (t < 5.5) return 'g';
+  if (t < 6.8) return 'y';
+  return 'r';
+}
+
+/* ---------- 車輛 ---------- */
+const CAR_COLORS = ['#e53935','#1e88e5','#fdd835','#f5f5f5','#37474f','#8e24aa','#00acc1','#fb8c00'];
+
+function laneEnds(a, b) {
+  const ax = XS[a[0]], ay = YS[a[1]], bx = XS[b[0]], by = YS[b[1]];
+  const len = Math.hypot(bx - ax, by - ay);
+  const dx = (bx - ax) / len, dy = (by - ay) / len;
+  const ox = -dy * LANE, oy = dx * LANE;      // 靠右行駛
+  return {
+    s: { x: ax + dx * EDGE + ox, y: ay + dy * EDGE + oy },
+    e: { x: bx - dx * EDGE + ox, y: by - dy * EDGE + oy },
+    dx, dy, len: len - EDGE * 2
+  };
+}
+function nextNode(from, to) {
+  const opts = neighbors(to[0], to[1]).filter(n => n[0] !== from[0] || n[1] !== from[1]);
+  return opts.length ? pick(opts) : from;
+}
+let carSeq = 0;
+function newCar() {
+  const type = Math.random() < .1 ? 'bus' : Math.random() < .12 ? 'truck' : Math.random() < .12 ? 'taxi' : 'car';
+  for (let tries = 0; ; tries++) {
+    const i = Math.floor(rnd(0, XS.length)), j = Math.floor(rnd(0, YS.length));
+    const from = [i, j], to = pick(neighbors(i, j));
+    const c = {
+      id: ++carSeq, kind: 'car', type, from, to, next: nextNode(from, to), lane: laneEnds(from, to),
+      d: 0, turn: null, v: 0, max: type === 'bus' ? rnd(45, 55) : type === 'truck' ? rnd(45, 60) : rnd(60, 95),
+      len: type === 'bus' ? 36 : type === 'truck' ? 30 : 22,
+      color: type === 'taxi' ? '#ffca28' : type === 'bus' ? '#43a047' : pick(CAR_COLORS),
+      x: 0, y: 0, a: 0, stuck: 0, trips: 0
+    };
+    c.d = rnd(0, c.lane.len - 20);
+    placeOnLane(c);
+    if (tries > 30 || !cars.some(o => Math.hypot(o.x - c.x, o.y - c.y) < 45)) return c;
+  }
+}
+function placeOnLane(c) {
+  const L = c.lane;
+  c.x = L.s.x + L.dx * c.d; c.y = L.s.y + L.dy * c.d;
+  c.a = Math.atan2(L.dy, L.dx);
+}
+function makeTurn(c) {
+  const A = c.lane, B = laneEnds(c.to, c.next);
+  const p0 = A.e, p2 = B.s;
+  let p1 = { x: (p0.x + p2.x) / 2, y: (p0.y + p2.y) / 2 };
+  if (Math.abs(A.dx * B.dx + A.dy * B.dy) < .5)
+    p1 = Math.abs(A.dx) > .5 ? { x: p2.x, y: p0.y } : { x: p0.x, y: p2.y };
+  const len = (Math.hypot(p1.x-p0.x, p1.y-p0.y) + Math.hypot(p2.x-p1.x, p2.y-p1.y) + Math.hypot(p2.x-p0.x, p2.y-p0.y)) / 2;
+  return { p0, p1, p2, len, d: 0, B };
+}
+function blocked(c, dt) {
+  const hx = Math.cos(c.a), hy = Math.sin(c.a);
+  let gap = Infinity;
+  for (const o of cars) {
+    if (o === c) continue;
+    const rx = o.x - c.x, ry = o.y - c.y;
+    const ahead = rx * hx + ry * hy;
+    if (ahead <= 0 || ahead > 80) continue;
+    if (Math.abs(-rx * hy + ry * hx) > 11) continue;
+    if (Math.cos(o.a - c.a) < .5) continue;       // 只理會同方向的車
+    // 兩車互認對方在前面時，讓編號小的先走，避免僵住
+    const ox = Math.cos(o.a), oy = Math.sin(o.a);
+    if (c.id < o.id && -rx * ox - ry * oy > 0 && Math.abs(rx * oy - ry * ox) <= 11) continue;
+    gap = Math.min(gap, ahead - (c.len + o.len) / 2);
+  }
+  // 禮讓斑馬線上的行人
+  if (!c.turn || c.turn.d > c.turn.len * .5) {
+    for (const p of people) {
+      if (!p.crossing) continue;
+      const rx = p.x - c.x, ry = p.y - c.y;
+      const ahead = rx * hx + ry * hy - c.len / 2;
+      if (ahead > 0 && ahead < 22 && Math.abs(-rx * hy + ry * hx) < 11) gap = Math.min(gap, ahead);
+    }
+  }
+  return gap;
+}
+function updateCar(c, dt) {
+  let gap = blocked(c, dt);
+  if (!c.turn) {
+    const remain = c.lane.len - c.d;
+    const axis = Math.abs(c.lane.dx) > .5 ? 'h' : 'v';
+    const s = light(c.to[0], c.to[1], axis);
+    if (s === 'r' && remain > -1 || (s === 'y' && remain > 25)) gap = Math.min(gap, remain + 4);
+    // 出口車道塞住時停在路口外，不佔住路口
+    if (remain < 40 && cars.some(o => o !== c && !o.turn && o.v < 5 && o.d < c.len + 6 &&
+        String(o.from) === String(c.to) && String(o.to) === String(c.next))) gap = Math.min(gap, remain + 4);
+  }
+  let target = c.max;
+  if (gap < 50) target = c.max * Math.max(0, (gap - 6) / 44);
+  if (c.turn) target = Math.min(target, 50);
+  c.v += Math.max(-260 * dt, Math.min(60 * dt, target - c.v));
+  // 避免互卡太久
+  c.stuck = c.v < 2 ? c.stuck + dt : 0;
+  if (c.stuck > CYCLE * 1.5) c.v = 25;
+  const step = c.v * dt;
+
+  if (!c.turn) {
+    c.d += step;
+    if (c.d >= c.lane.len) { c.turn = makeTurn(c); c.turn.d = c.d - c.lane.len; }
+    else { placeOnLane(c); return; }
+  } else c.turn.d += step;
+
+  const T = c.turn;
+  const t = Math.min(1, T.d / T.len), u = 1 - t;
+  c.x = u*u*T.p0.x + 2*u*t*T.p1.x + t*t*T.p2.x;
+  c.y = u*u*T.p0.y + 2*u*t*T.p1.y + t*t*T.p2.y;
+  const gx = u*(T.p1.x-T.p0.x) + t*(T.p2.x-T.p1.x), gy = u*(T.p1.y-T.p0.y) + t*(T.p2.y-T.p1.y);
+  if (gx || gy) c.a = Math.atan2(gy, gx);
+  if (t >= 1) {
+    c.from = c.to; c.to = c.next; c.next = nextNode(c.from, c.to);
+    c.lane = T.B; c.d = T.d - T.len; c.turn = null; c.trips++;
+    placeOnLane(c);
+  }
+}
+
+/* ---------- 行人 ---------- */
+// 節點 = 路口四個角落 (i, j, sx, sy)
+const cornerPos = n => ({ x: XS[n.i] + n.sx * WALK, y: YS[n.j] + n.sy * WALK });
+function walkOptions(n) {
+  const o = [
+    { i: n.i, j: n.j, sx: -n.sx, sy: n.sy, cross: 'h' },   // 橫越直向道路
+    { i: n.i, j: n.j, sx: n.sx, sy: -n.sy, cross: 'v' }    // 橫越橫向道路
+  ];
+  if (hasLink(n.i, n.j, n.i + n.sx, n.j)) o.push({ i: n.i + n.sx, j: n.j, sx: -n.sx, sy: n.sy });
+  if (hasLink(n.i, n.j, n.i, n.j + n.sy)) o.push({ i: n.i, j: n.j + n.sy, sx: n.sx, sy: -n.sy });
+  return o;
+}
+const SHIRTS = ['#ff5252','#448aff','#ffd740','#69f0ae','#e040fb','#ffffff','#ff9100','#18ffff'];
+const NAMES = ['小明','小華','阿美','志強','淑芬','家豪','怡君','建宏','雅婷','俊傑','佩珊','阿嬤','阿公','小安','承恩'];
+const GOALS = ['去上班','去買咖啡','去公園散步','回家','去超市','去上學','找朋友','去吃午餐','運動中'];
+
+function newPerson() {
+  const n = { i: Math.floor(rnd(0, XS.length)), j: Math.floor(rnd(0, YS.length)), sx: pick([-1,1]), sy: pick([-1,1]) };
+  const all = walkOptions(n), along = all.filter(o => !o.cross);   // 最外側角落只能過馬路
+  const p = {
+    kind: 'person', node: n, target: pick(along.length ? along : all), t: Math.random(), speed: rnd(14, 26),
+    color: pick(SHIRTS), skin: pick(['#ffd7b0','#e8b48a','#c68a62']),
+    name: pick(NAMES), goal: pick(GOALS), off: rnd(-5, 5), crossing: false, waiting: false,
+    prev: null, step: rnd(0, 6), x: 0, y: 0
+  };
+  placePerson(p);
+  return p;
+}
+function placePerson(p) {
+  const a = cornerPos(p.node), b = cornerPos(p.target);
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  p.x = a.x + (b.x - a.x) * p.t - (b.y - a.y) / len * p.off;
+  p.y = a.y + (b.y - a.y) * p.t + (b.x - a.x) / len * p.off;
+  return len;
+}
+function canCross(node, axis) {
+  if (!hasLight(node.i, node.j)) return true;
+  // 行走方向與綠燈車流相同才可過，且要剩足夠時間
+  let t = phaseTime(node.i, node.j);
+  if (axis === 'h') t = (t + CYCLE / 2) % CYCLE;
+  return t < 3.5;
+}
+function updatePerson(p, dt) {
+  p.waiting = false;
+  if (p.target.cross && p.t === 0) {
+    if (!canCross(p.node, p.target.cross)) { p.waiting = true; return; }
+  }
+  const len = placePerson(p);
+  p.crossing = !!p.target.cross && p.t > .08 && p.t < .92;
+  p.t += p.speed * (p.crossing ? 1.5 : 1) * dt / len;
+  p.step += dt * p.speed * .5;
+  if (p.t >= 1) {
+    const came = p.node;
+    p.node = p.target; p.t = 0; p.crossing = false;
+    let opts = walkOptions(p.node).filter(o => !(o.i === came.i && o.j === came.j && o.sx === came.sx && o.sy === came.sy));
+    // 少一點亂穿馬路，多沿著人行道走
+    const along = opts.filter(o => !o.cross);
+    p.target = along.length && Math.random() < .6 ? pick(along) : pick(opts);
+    if (Math.random() < .1) p.goal = pick(GOALS);
+  }
+  placePerson(p);
+}
+
+/* ---------- 船 ---------- */
+const BOAT_NAMES = ['海風號','順利號','白鷺號','晨光號','藍鯨號','金龍號','飛魚號'];
+function newBoat() {
+  const type = pick(['cargo','sail','sail','speed','ferry']);
+  const dir = pick([1, -1]);
+  const b = {
+    kind: 'boat', type, dir, name: pick(BOAT_NAMES),
+    base: dir > 0 ? rnd(618, 645) : rnd(535, 562),
+    len: { cargo: 96, sail: 44, speed: 36, ferry: 70 }[type],
+    max: { cargo: rnd(16, 22), sail: rnd(22, 32), speed: rnd(75, 105), ferry: rnd(30, 40) }[type],
+    color: pick(['#c62828','#1565c0','#ef6c00','#00695c','#6a1b9a']),
+    x: 0, y: 0, v: 0, ph: rnd(0, 6)
+  };
+  // 找一個不重疊的位置
+  for (let k = 0; k < 40; k++) {
+    b.x = rnd(-60, W + 60);
+    if (!boats.some(o => o.dir === dir && Math.abs(o.x - b.x) < (o.len + b.len) / 2 + 30)) break;
+  }
+  b.y = b.base; b.v = b.max;
+  return b;
+}
+function updateBoat(b, dt) {
+  let target = b.max;
+  const span = W + 240;
+  for (const o of boats) {
+    if (o === b || o.dir !== b.dir) continue;
+    const ahead = (((o.x - b.x) * b.dir) % span + span) % span;
+    const gap = ahead - (o.len + b.len) / 2;
+    if (ahead < span / 2 && gap < 60) target = Math.min(target, o.v * Math.max(0, gap / 40));
+  }
+  b.v += (target - b.v) * Math.min(1, dt * 2);
+  b.x += b.v * b.dir * dt;
+  if (b.x > W + 120) b.x -= span;
+  if (b.x < -120) b.x += span;
+  b.y = b.base + Math.sin(simTime * 1.4 + b.ph) * 2.5;
+}
+
+let cars = [], people = [], boats = [];
+function setCount(list, n, make) {
+  while (list.length < n) list.push(make());
+  if (list.length > n) list.length = n;
+}
+
+/* ---------- 靜態場景 ---------- */
+const buildings = [], trees = [], parks = [];
+function buildScene() {
+  const xb = [-EDGE - 40, ...XS, W + EDGE + 40];
+  const yb = [-EDGE - 40, ...YS, H + EDGE + 40];
+  let n = 0;
+  for (let i = 0; i < xb.length - 1; i++) for (let j = 0; j < yb.length - 1; j++) {
+    const x0 = Math.max(4, xb[i] + EDGE + 4), x1 = Math.min(W - 4, xb[i+1] - EDGE - 4);
+    let y0 = Math.max(4, yb[j] + EDGE + 4), y1 = Math.min(H - 4, yb[j+1] - EDGE - 4);
+    if (j === 2) {   // 河岸兩側的區塊不蓋房子，只種樹
+      for (const [a, b] of [[y0, RIVER.top - 12], [RIVER.bottom + 12, y1]])
+        for (let x = x0 + 12; x < x1 - 8; x += rnd(22, 40))
+          if (b - a > 14) trees.push({ x, y: rnd(a + 6, b - 6), r: rnd(8, 13) });
+      continue;
+    }
+    const w = x1 - x0, h = y1 - y0;
+    if (w < 30 || h < 30) continue;
+    n++;
+    if (n % 5 === 2 && w > 100 && h > 100) {
+      parks.push({ x: x0, y: y0, w, h });
+      for (let k = 0; k < 26; k++) {
+        const t = { x: rnd(x0 + 14, x1 - 14), y: rnd(y0 + 14, y1 - 14), r: rnd(8, 15) };
+        if (Math.hypot((t.x - x0 - w/2) / (w*.3), (t.y - y0 - h/2) / (h*.3)) > 1) trees.push(t);
+      }
+      continue;
+    }
+    const cols = Math.max(1, Math.round(w / 95)), rows = Math.max(1, Math.round(h / 90));
+    for (let a = 0; a < cols; a++) for (let b = 0; b < rows; b++) {
+      const cw = w / cols, ch = h / rows;
+      const bw = cw - rnd(10, 22), bh = ch - rnd(10, 22);
+      if (bw < 20 || bh < 20) continue;
+      buildings.push({
+        x: x0 + a * cw + (cw - bw) / 2, y: y0 + b * ch + (ch - bh) / 2, w: bw, h: bh,
+        tall: rnd(5, 14),
+        color: pick(['#d7a98c','#b0bec5','#e6cf9c','#a5b4d4','#c9877a','#9fbfa8','#d9d3c7']),
+        lit: Array.from({ length: 40 }, () => Math.random() < .55)
+      });
+    }
+  }
+}
+
+/* ---------- 繪圖 ---------- */
+function box(x, y, w, h, color, r = 0) {
+  ctx.fillStyle = color;
+  if (!r) return ctx.fillRect(x, y, w, h);
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill();
+}
+function dot(x, y, r, color) {
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+}
+
+function drawGround() {
+  box(0, 0, W, H, '#7cb35a');
+  for (const p of parks) {
+    box(p.x, p.y, p.w, p.h, '#8fcb68', 14);
+    ctx.fillStyle = '#5bb6e0'; ctx.beginPath();
+    ctx.ellipse(p.x + p.w/2, p.y + p.h/2, p.w*.22, p.h*.2, 0, 0, 7); ctx.fill();
+  }
+  box(0, RIVER.top - 8, W, RIVER.bottom - RIVER.top + 16, '#d8c690');
+  box(0, RIVER.top, W, RIVER.bottom - RIVER.top, '#3d9bd1');
+  ctx.strokeStyle = 'rgba(255,255,255,.28)'; ctx.lineWidth = 2;
+  for (let k = 0; k < 70; k++) {
+    const x = (k * 97 + simTime * 9) % W, y = RIVER.top + 10 + (k * 41) % (RIVER.bottom - RIVER.top - 20);
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.quadraticCurveTo(x + 7, y - 4, x + 14, y); ctx.stroke();
+  }
+}
+
+// 直向道路分段：沒有橋的路在河邊中斷
+function vSegments(i) {
+  return BRIDGES.includes(i) ? [[0, H]] : [[0, YS[1] + EDGE], [YS[2] - EDGE, H]];
+}
+function drawRoads() {
+  // 人行道
+  for (const y of YS) box(0, y - EDGE, W, EDGE * 2, '#c9c6bd');
+  XS.forEach((x, i) => vSegments(i).forEach(([a, b]) => box(x - EDGE, a, EDGE * 2, b - a, '#c9c6bd')));
+  // 橋欄杆
+  for (const i of BRIDGES) for (const s of [-1, 1])
+    box(XS[i] + s * EDGE - 3, RIVER.top - 10, 6, RIVER.bottom - RIVER.top + 20, '#8d6e63', 2);
+  // 車道
+  for (const y of YS) box(0, y - ROAD, W, ROAD * 2, '#4a4e56');
+  XS.forEach((x, i) => vSegments(i).forEach(([a, b]) => {
+    // 無橋路段的端點縮回路口
+    const top = a === YS[2] - EDGE ? YS[2] : a;
+    const bot = !BRIDGES.includes(i) && a === 0 ? YS[1] : b;
+    box(x - ROAD, top, ROAD * 2, bot - top, '#4a4e56');
+  }));
+  // 中線
+  ctx.strokeStyle = '#f4c542'; ctx.lineWidth = 2; ctx.setLineDash([14, 10]);
+  const line = (x0, y0, x1, y1) => { ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); };
+  for (const y of YS) {
+    const cuts = [-EDGE, ...XS, W + EDGE];
+    for (let k = 0; k < cuts.length - 1; k++) line(cuts[k] + EDGE, y, cuts[k+1] - EDGE, y);
+  }
+  XS.forEach((x, i) => {
+    const cuts = [-EDGE, ...YS, H + EDGE];
+    for (let k = 0; k < cuts.length - 1; k++) {
+      if (k === 2 && !BRIDGES.includes(i)) continue;
+      line(x, cuts[k] + EDGE, x, cuts[k+1] - EDGE);
+    }
+  });
+  ctx.setLineDash([]);
+  // 斑馬線
+  XS.forEach(x => YS.forEach(y => {
+    for (let k = -ROAD + 3; k < ROAD - 3; k += 9) {
+      for (const s of [-1, 1]) {
+        box(x + k, y + s * WALK - 7, 5, 14, '#eceff1');
+        box(x + s * WALK - 7, y + k, 14, 5, '#eceff1');
+      }
+    }
+  }));
+}
+function drawLights() {
+  const col = { r: '#ff3b30', y: '#ffcc00', g: '#34e05a' };
+  XS.forEach((x, i) => YS.forEach((y, j) => {
+    if (!hasLight(i, j)) return;
+    for (const [sx, sy, axis] of [[-1, 1, 'h'], [1, -1, 'h'], [-1, -1, 'v'], [1, 1, 'v']]) {
+      const px = x + sx * (EDGE + 2), py = y + sy * (ROAD + 4);
+      const qx = x + sx * (ROAD + 4), qy = y + sy * (EDGE + 2);
+      const [lx, ly] = axis === 'h' ? [px, py] : [qx, qy];
+      dot(lx, ly, 6, '#1c1f24'); dot(lx, ly, 4, col[light(i, j, axis)]);
+    }
+  }));
+}
+
+function drawCar(c) {
+  ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.a);
+  const L = c.len, w = c.type === 'bus' || c.type === 'truck' ? 15 : 13;
+  box(-L/2 + 2, -w/2 + 3, L, w, 'rgba(0,0,0,.25)', 4);
+  box(-L/2, -w/2, L, w, c.color, 4);
+  if (c.type === 'truck') {
+    box(-L/2, -w/2, L * .65, w, '#e0e0e0', 2);
+    box(L/2 - 7, -w/2 + 2, 3, w - 4, '#263238');
+  } else if (c.type === 'bus') {
+    for (let k = -L/2 + 4; k < L/2 - 6; k += 7) box(k, -w/2 + 2, 5, w - 4, '#cfeefa', 1);
+  } else {
+    box(1, -w/2 + 2, 5, w - 4, '#263238', 1);
+    box(-8, -w/2 + 2, 3, w - 4, '#263238', 1);
+    if (c.type === 'taxi') box(-3, -2, 4, 4, '#212121');
+  }
+  const braking = c.v < c.max * .35;
+  box(-L/2, -w/2 + 1, 2, 3, braking ? '#ff1744' : '#8e2430');
+  box(-L/2, w/2 - 4, 2, 3, braking ? '#ff1744' : '#8e2430');
+  ctx.restore();
+}
+function drawPerson(p) {
+  const bob = p.waiting ? 0 : Math.sin(p.step) * 2.4;
+  dot(p.x + 1.5, p.y + 2, 4.5, 'rgba(0,0,0,.25)');
+  dot(p.x + bob, p.y + 3, 1.8, '#37474f');
+  dot(p.x - bob, p.y - 3, 1.8, '#37474f');
+  dot(p.x, p.y, 4.2, p.color);
+  dot(p.x, p.y, 2.4, p.skin);
+}
+function drawBoat(b) {
+  ctx.save(); ctx.translate(b.x, b.y); ctx.scale(b.dir, 1);
+  const L = b.len, w = b.type === 'cargo' ? 26 : b.type === 'ferry' ? 24 : 15;
+  // 水波尾跡
+  ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.lineWidth = 2;
+  const wake = Math.min(90, b.v * (b.type === 'speed' ? 1 : 1.4));
+  for (const s of [-1, 1]) {
+    ctx.beginPath(); ctx.moveTo(-L/2, s * w * .3);
+    ctx.lineTo(-L/2 - wake, s * (w * .3 + wake * .18)); ctx.stroke();
+  }
+  ctx.fillStyle = b.type === 'sail' ? '#8d5a3b' : b.type === 'ferry' ? '#f5f5f5' : b.color;
+  ctx.beginPath();
+  ctx.moveTo(-L/2, -w/2); ctx.lineTo(L/4, -w/2);
+  ctx.quadraticCurveTo(L/2, -w/4, L/2 + 4, 0);
+  ctx.quadraticCurveTo(L/2, w/4, L/4, w/2);
+  ctx.lineTo(-L/2, w/2); ctx.closePath(); ctx.fill();
+  if (b.type === 'cargo') {
+    ['#ff7043','#42a5f5','#66bb6a','#ffee58'].forEach((c, k) => box(-L/2 + 20 + k * 15, -9, 13, 18, c, 1));
+    box(-L/2 + 4, -8, 13, 16, '#eceff1', 2);
+  } else if (b.type === 'ferry') {
+    box(-L/2 + 8, -8, L * .6, 16, b.color, 4);
+    for (let k = 0; k < 5; k++) box(-L/2 + 12 + k * 7, -4, 4, 8, '#e1f5fe');
+  } else if (b.type === 'sail') {
+    ctx.fillStyle = '#fff'; ctx.beginPath();
+    ctx.moveTo(6, 0); ctx.quadraticCurveTo(0, -30, -16, -3); ctx.closePath(); ctx.fill();
+    dot(6, 0, 2.5, '#3e2723');
+  } else {
+    box(-6, -5, 14, 10, '#fff', 4);
+  }
+  ctx.restore();
+}
+function drawTrees() {
+  for (const t of trees) {
+    dot(t.x + 4, t.y + 5, t.r, 'rgba(0,0,0,.2)');
+    dot(t.x, t.y, t.r, '#3f7f36');
+    dot(t.x - t.r * .25, t.y - t.r * .25, t.r * .55, '#57a047');
+  }
+}
+function drawBuildings() {
+  for (const b of buildings) {
+    box(b.x + b.tall, b.y + b.tall, b.w, b.h, 'rgba(0,0,0,.25)', 4);
+    box(b.x, b.y, b.w, b.h, b.color, 4);
+    box(b.x + 5, b.y + 5, b.w - 10, b.h - 10, 'rgba(255,255,255,.18)', 3);
+  }
+}
+function drawWindows(dark) {
+  let k;
+  for (const b of buildings) {
+    k = 0;
+    for (let y = b.y + 10; y < b.y + b.h - 12; y += 15)
+      for (let x = b.x + 10; x < b.x + b.w - 12; x += 15, k++) {
+        const on = dark > .25 && b.lit[k % b.lit.length];
+        box(x, y, 7, 7, on ? '#ffe082' : 'rgba(40,60,80,.45)');
+      }
+  }
+}
+function glow(x, y, r, color) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color); g.addColorStop(1, 'rgba(255,220,120,0)');
+  dot(x, y, r, g);
+}
+
+/* ---------- 時間與日夜 ---------- */
+let hour = 8;
+function darkness() {
+  if (hour >= 7 && hour < 17) return 0;
+  if (hour >= 17 && hour < 20) return (hour - 17) / 3;
+  if (hour >= 5 && hour < 7) return (7 - hour) / 2;
+  return 1;
+}
+
+/* ---------- 視角 ---------- */
+const view = { x: W / 2, y: H / 2, z: 1 };
+let follow = null, fitZoom = 1;
+function resize() {
+  cv.width = innerWidth * devicePixelRatio;
+  cv.height = innerHeight * devicePixelRatio;
+  fitZoom = Math.min(innerWidth / W, innerHeight / H) || 1;
+}
+function fit() {
+  follow = null; view.x = W / 2; view.y = H / 2; view.z = fitZoom;
+}
+addEventListener('resize', () => { resize(); fit(); });
+const toWorld = (sx, sy) => ({ x: (sx - innerWidth / 2) / view.z + view.x, y: (sy - innerHeight / 2) / view.z + view.y });
+
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const before = toWorld(e.clientX, e.clientY);
+  view.z = Math.max(fitZoom * .7, Math.min(5, view.z * Math.exp(-e.deltaY * .0012)));
+  if (!follow) {
+    const after = toWorld(e.clientX, e.clientY);
+    view.x += before.x - after.x; view.y += before.y - after.y;
+  }
+}, { passive: false });
+
+let drag = null;
+cv.addEventListener('pointerdown', e => {
+  drag = { x: e.clientX, y: e.clientY, moved: false };
+  cv.setPointerCapture(e.pointerId); cv.classList.add('drag');
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+  drag.moved = true; follow = null;
+  view.x -= dx / view.z; view.y -= dy / view.z;
+  drag.x = e.clientX; drag.y = e.clientY;
+});
+cv.addEventListener('pointerup', e => {
+  cv.classList.remove('drag');
+  if (drag && !drag.moved) {
+    const p = toWorld(e.clientX, e.clientY);
+    let best = null, bd = Math.max(22, 18 / view.z);
+    for (const o of [...people, ...cars, ...boats]) {
+      const d = Math.hypot(o.x - p.x, o.y - p.y);
+      if (d < bd) { bd = d; best = o; }
+    }
+    follow = best;
+    if (best) view.z = Math.max(view.z, 2);
+  }
+  drag = null;
+});
+
+function showInfo() {
+  const el = $('info');
+  if (follow && ![...people, ...cars, ...boats].includes(follow)) follow = null;
+  el.style.display = follow ? 'block' : 'none';
+  if (!follow) return;
+  const o = follow;
+  let html;
+  if (o.kind === 'person')
+    html = `<b>🚶 ${o.name}</b><br>目的：${o.goal}<br>狀態：${o.waiting ? '等紅燈' : o.crossing ? '過馬路' : '走路中'}`;
+  else if (o.kind === 'car')
+    html = `<b>🚗 ${{ bus: '公車', truck: '貨車', taxi: '計程車', car: '小客車' }[o.type]}</b><br>時速：${Math.round(o.v * .6)} km/h<br>狀態：${o.v < 3 ? '停等中' : o.turn ? '通過路口' : '行駛中'}<br>經過路口：${o.trips} 個`;
+  else
+    html = `<b>⛵ ${o.name}</b><br>船型：${{ cargo: '貨輪', sail: '帆船', speed: '快艇', ferry: '渡輪' }[o.type]}<br>航向：${o.dir > 0 ? '往東 →' : '← 往西'}<br>航速：${Math.round(o.v * .3)} 節`;
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+/* ---------- 控制 ---------- */
+let paused = false, speed = 1;
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? '▶ 繼續' : '⏸ 暫停'; };
+document.querySelectorAll('[data-speed]').forEach(btn => btn.onclick = () => {
+  speed = +btn.dataset.speed;
+  document.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('on', b === btn));
+});
+$('night').onclick = () => { hour = darkness() > .5 ? 10 : 21; };
+$('fit').onclick = fit;
+$('fold').onclick = () => {
+  const hidden = $('body').style.display === 'none';
+  $('body').style.display = hidden ? '' : 'none';
+  $('fold').textContent = hidden ? '－' : '＋';
+};
+function syncCounts() {
+  setCount(people, +$('sP').value, newPerson);
+  setCount(cars, +$('sC').value, newCar);
+  setCount(boats, +$('sB').value, newBoat);
+  $('nP').textContent = people.length; $('nC').textContent = cars.length; $('nB').textContent = boats.length;
+}
+['sP','sC','sB'].forEach(id => $(id).oninput = syncCounts);
+
+/* ---------- 主迴圈 ---------- */
+function update(dt) {
+  simTime += dt;
+  hour = (hour + dt * .15) % 24;       // 一天約 160 秒
+  people.forEach(p => updatePerson(p, dt));
+  cars.forEach(c => updateCar(c, dt));
+  boats.forEach(b => updateBoat(b, dt));
+}
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#243024'; ctx.fillRect(0, 0, cv.width, cv.height);
+  if (follow) { view.x += (follow.x - view.x) * .12; view.y += (follow.y - view.y) * .12; }
+  const k = view.z * devicePixelRatio;
+  ctx.setTransform(k, 0, 0, k, cv.width / 2 - view.x * k, cv.height / 2 - view.y * k);
+
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  drawGround();
+  boats.forEach(drawBoat);
+  drawRoads();               // 橋畫在船上面
+  people.forEach(drawPerson);
+  cars.forEach(drawCar);
+  drawTrees();
+  drawBuildings();
+  drawLights();
+
+  const dark = darkness();
+  if (dark > 0) box(0, 0, W, H, `rgba(10,18,55,${dark * .6})`);
+  drawWindows(dark);
+  if (dark > .25) {
+    ctx.globalCompositeOperation = 'lighter';
+    for (const c of cars) glow(c.x + Math.cos(c.a) * (c.len/2 + 12), c.y + Math.sin(c.a) * (c.len/2 + 12), 22, `rgba(255,230,150,${dark * .5})`);
+    for (const x of XS) for (const y of YS) glow(x - EDGE, y - EDGE, 48, `rgba(255,200,110,${dark * .35})`);
+    for (const b of boats) glow(b.x, b.y, 20, `rgba(255,210,130,${dark * .55})`);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  if (follow) {
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(follow.x, follow.y, (follow.len || 14) * .75 + Math.sin(simTime * 5) * 2, 0, 7); ctx.stroke();
+  }
+  ctx.restore();
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000);
+  last = now;
+  if (!paused) for (let s = 0; s < speed; s++) update(dt);
+  draw();
+  showInfo();
+  const h = Math.floor(hour), m = Math.floor((hour - h) * 60 / 10) * 10;
+  $('clock').textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  requestAnimationFrame(frame);
+}
+
+resize(); fit(); buildScene(); syncCounts();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
