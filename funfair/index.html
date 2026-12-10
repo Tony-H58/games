@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模擬遊樂場</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #1b1740; font-family: "Microsoft JhengHei", sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; cursor: pointer; touch-action: none; }
+  .panel { position: fixed; background: rgba(45,20,66,.86); color: #fff; border-radius: 12px; padding: 12px 14px; font-size: 16px; }
+  #ctrl { top: 12px; left: 12px; width: 215px; max-height: calc(100% - 24px); overflow: auto; }
+  #ctrl h1 { font-size: 19px; display: flex; justify-content: space-between; align-items: center; }
+  #body { margin-top: 10px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+  button { background: #7b3fa0; color: #fff; border: 0; border-radius: 8px; padding: 7px 4px; font: inherit; cursor: pointer; white-space: nowrap; }
+  button:hover { background: #9b52c8; }
+  button.on { background: #f0821e; }
+  h1 button { width: 32px; padding: 2px; }
+  input[type=range] { width: 100%; }
+  #stats { line-height: 1.7; }
+  #hint { color: #e3cdf0; line-height: 1.5; }
+  #info { right: 12px; bottom: 12px; width: 230px; display: none; line-height: 1.7; }
+  #info button { width: 100%; margin-top: 6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="ctrl" class="panel">
+  <h1>🎡 模擬遊樂場 <button id="fold" title="收合">－</button></h1>
+  <div id="body">
+    <div id="stats">遊客：<b id="nV">0</b> 人<br>累計搭乘：<b id="rides">0</b> 人次</div>
+    <input id="sV" type="range" min="10" max="150" value="70" title="遊客人數">
+    <div class="grid">
+      <button id="night">🌙 夜場</button>
+      <button id="fire">🎆 放煙火</button>
+      <button id="fast">⏩ 加速</button>
+      <button id="pause">⏸ 暫停</button>
+    </div>
+    <div id="hint">點遊樂設施：看排隊狀況<br>點天空：放煙火<br>點遊客：看心情</div>
+  </div>
+</div>
+<div id="info" class="panel"><div id="infoText"></div><button id="go">▶ 立刻開動</button></div>
+
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+const rnd = (a, b) => a + Math.random() * (b - a);
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const TAU = Math.PI * 2;
+const W = 1600, H = 950, GROUND = 520;
+const COLORS = ['#ff5252', '#ffb300', '#ffee58', '#66bb6a', '#29b6f6', '#7e57c2', '#ec407a', '#26c6da'];
+
+let time = 0, night = false, dim = 0, paused = false, speed = 1, total = 0;
+let visitors = [], sparks = [], rockets = [], selected = null;
+
+/* ---------- 雲霄飛車軌道 ---------- */
+const CTRL = [
+  [640, 505], [760, 505], [880, 480], [990, 330], [1070, 160], [1150, 130], [1220, 220],
+  [1290, 400], [1380, 450], [1480, 360], [1520, 230], [1440, 120], [1300, 80], [1080, 75],
+  [900, 130], [820, 270], [760, 360], [690, 340], [660, 260], [700, 190], [770, 200],
+  [780, 290], [700, 380], [590, 390], [480, 250], [380, 190], [300, 280], [330, 420], [450, 500]
+];
+const track = [];
+(function buildTrack() {
+  const n = CTRL.length, raw = [];
+  for (let i = 0; i < n; i++) {
+    const [p0, p1, p2, p3] = [-1, 0, 1, 2].map(k => CTRL[(i + k + n) % n]);
+    for (let t = 0; t < 1; t += .05) {
+      const f = d => .5 * (2 * p1[d] + (p2[d] - p0[d]) * t + (2 * p0[d] - 5 * p1[d] + 4 * p2[d] - p3[d]) * t * t + (3 * p1[d] - p0[d] - 3 * p2[d] + p3[d]) * t * t * t);
+      raw.push([f(0), f(1)]);
+    }
+  }
+  let len = 0;
+  raw.forEach((p, i) => {
+    if (i) len += Math.hypot(p[0] - raw[i - 1][0], p[1] - raw[i - 1][1]);
+    track.push({ x: p[0], y: p[1], s: len });
+  });
+  track.total = len + Math.hypot(raw[0][0] - raw[raw.length - 1][0], raw[0][1] - raw[raw.length - 1][1]);
+})();
+function trackAt(s) {
+  const L = track.total;
+  s = ((s % L) + L) % L;
+  let lo = 0, hi = track.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (track[m].s <= s) lo = m; else hi = m - 1; }
+  const a = track[lo], b = track[(lo + 1) % track.length];
+  const bs = lo + 1 < track.length ? b.s : L;
+  const t = (s - a.s) / (bs - a.s || 1);
+  return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, a: Math.atan2(b.y - a.y, b.x - a.x) };
+}
+
+/* ---------- 遊樂設施 ---------- */
+// ex = 排隊入口 x 座標
+const rides = [
+  { key: 'tower', name: '自由落體', icon: '🗼', cap: 8, dur: 11, ex: 150, hit: [75, 150, 150, 520] },
+  { key: 'carousel', name: '旋轉木馬', icon: '🎠', cap: 10, dur: 14, ex: 410, hit: [280, 470, 300, 220] },
+  { key: 'coaster', name: '雲霄飛車', icon: '🎢', cap: 12, dur: 0, ex: 660, hit: [300, 60, 760, 300] },
+  { key: 'ship', name: '海盜船', icon: '🏴‍☠️', cap: 12, dur: 14, ex: 860, hit: [700, 440, 280, 240] },
+  { key: 'bumper', name: '碰碰車', icon: '🚗', cap: 8, dur: 13, ex: 1100, hit: [990, 540, 220, 150] },
+  { key: 'wheel', name: '摩天輪', icon: '🎡', cap: 12, dur: 20, ex: 1390, hit: [1215, 215, 350, 450] }
+];
+for (const r of rides) Object.assign(r, { state: 'load', t: 0, riders: [], queue: [], served: 0, boardT: 0 });
+const R = Object.fromEntries(rides.map(r => [r.key, r]));
+
+let wheelAngle = 0, carouselAngle = 0, shipAngle = 0, trainS = 40;
+const bumpers = Array.from({ length: 8 }, (_, i) => ({ x: 1020 + (i % 4) * 52, y: 600 + Math.floor(i / 4) * 55, vx: rnd(-60, 60), vy: rnd(-40, 40), color: COLORS[i] }));
+const QUEUE_MAX = 14;
+const queuePos = (r, i) => ({ x: r.ex + (i % 7) * 17 - 51, y: 742 + Math.floor(i / 7) * 22 });
+
+function startRide(r) {
+  r.state = 'run'; r.t = 0;
+  if (r.key === 'coaster') r.dist = 0;
+}
+function endRide(r) {
+  r.state = 'load'; r.t = 0;
+  for (const v of r.riders) {
+    v.state = 'walk'; v.ride = null; v.x = r.ex + rnd(50, 90); v.y = rnd(690, 705);
+    v.mood = Math.min(100, v.mood + 25); v.say = pick(['好好玩！', '再一次！', '好刺激！', '頭好暈～', '哇～']); v.sayT = Math.random() < .35 ? 2 : 0;
+    stroll(v);
+  }
+  r.riders = [];
+}
+function updateRide(r, dt) {
+  r.t += dt;
+  if (r.state === 'load') {
+    r.boardT -= dt;
+    const first = r.queue[0];
+    if (first && first.state === 'queue' && r.riders.length < r.cap && r.boardT <= 0) {
+      r.queue.shift(); first.state = 'ride'; first.ride = r; r.riders.push(first);
+      r.served++; total++; r.boardT = .3;
+    }
+    if (r.riders.length >= r.cap || (r.riders.length && r.t > 8)) startRide(r);
+  } else if (r.key !== 'coaster' && r.t >= r.dur) endRide(r);
+
+  const run = r.state === 'run';
+  if (r.key === 'wheel') wheelAngle += dt * (run ? .45 : .04);
+  if (r.key === 'carousel') carouselAngle += dt * (run ? 1.1 : .08);
+  if (r.key === 'ship') {
+    const amp = run ? 1.15 * Math.min(1, r.t / 5, Math.max(0, (r.dur - r.t) / 4)) : 0;
+    shipAngle = Math.sin(r.t * 2.2) * amp;
+  }
+  if (r.key === 'coaster' && run) {
+    const p = trackAt(trainS);
+    const v = Math.sqrt(8000 + Math.max(0, p.y - 70) * 330);   // 越低越快
+    trainS += v * dt; r.dist += v * dt;
+    if (r.dist >= track.total) { trainS = 40; endRide(r); }
+  }
+  if (r.key === 'bumper' && run) {
+    for (const b of bumpers) {
+      b.x += b.vx * dt; b.y += b.vy * dt;
+      if (b.x < 1015 || b.x > 1185) { b.vx *= -1; b.x = clamp(b.x, 1015, 1185); }
+      if (b.y < 590 || b.y > 662) { b.vy *= -1; b.y = clamp(b.y, 590, 662); }
+      for (const o of bumpers) {
+        if (o === b) continue;
+        const dx = b.x - o.x, dy = b.y - o.y, d = Math.hypot(dx, dy);
+        if (d < 32 && d > 0) {
+          b.vx = dx / d * rnd(40, 90); b.vy = dy / d * rnd(30, 60);
+          o.vx = -b.vx; o.vy = -b.vy;
+        }
+      }
+    }
+  }
+}
+// 自由落體座艙高度 0=地面 1=最高
+function towerHeight() {
+  const r = R.tower;
+  if (r.state !== 'run') return 0;
+  const t = r.t;
+  if (t < 5) return t / 5;
+  if (t < 6.5) return 1;
+  if (t < 7.3) return 1 - ((t - 6.5) / .8) ** 2;
+  return Math.abs(Math.sin((t - 7.3) * 4)) * .25 * Math.max(0, 1 - (t - 7.3) / 2.5);
+}
+
+/* ---------- 遊客 ---------- */
+const NAMES = ['小明', '小美', '阿豪', '婷婷', '阿宏', '妞妞', '大雄', '靜香', '阿凱', '圓圓', '小傑', '安安'];
+const STALLS = [{ x: 280, name: '爆米花', icon: '🍿' }, { x: 720, name: '冰淇淋', icon: '🍦' }, { x: 1160, name: '氣球攤', icon: '🎈' }];
+
+function newVisitor(atGate) {
+  const v = {
+    x: atGate ? pick([-20, W + 20]) : rnd(40, W - 40), y: rnd(790, 850),
+    shirt: pick(COLORS), hair: pick(['#3b2416', '#111', '#8a5a2b', '#d9a441']),
+    k: Math.random() < .3 ? .75 : 1, speed: rnd(45, 75), name: pick(NAMES),
+    mood: Math.round(rnd(50, 75)), state: 'walk', tx: 0, ty: 0, ride: null, goal: null,
+    ph: rnd(0, TAU), say: '', sayT: 0, wait: 0, item: null, balloon: pick(COLORS)
+  };
+  stroll(v);
+  return v;
+}
+function stroll(v) { v.goal = null; v.tx = rnd(40, W - 40); v.ty = rnd(790, 850); }
+function decide(v) {
+  const dice = Math.random();
+  if (dice < .62) {
+    const open = rides.filter(r => r.queue.length < QUEUE_MAX);
+    if (open.length) {
+      // 偏好排隊短的
+      open.sort((a, b) => a.queue.length + rnd(0, 8) - b.queue.length - rnd(0, 8));
+      const r = pick(open.slice(0, 3));
+      v.goal = { ride: r }; v.tx = r.ex; v.ty = 795; return;
+    }
+  }
+  if (dice < .77 && !v.item) {
+    const s = pick(STALLS);
+    v.goal = { stall: s }; v.tx = s.x + rnd(-40, 40); v.ty = rnd(860, 875); return;
+  }
+  stroll(v);
+}
+function updateVisitor(v, dt) {
+  v.sayT = Math.max(0, v.sayT - dt);
+  if (v.state === 'ride') return;
+  if (v.state === 'snack') {
+    v.wait -= dt;
+    if (v.wait <= 0) { v.state = 'walk'; stroll(v); }
+    return;
+  }
+  if (v.state === 'queue') {
+    const i = v.goal.ride.queue.indexOf(v);
+    const p = queuePos(v.goal.ride, i);
+    v.tx = p.x; v.ty = p.y;
+  }
+  const dx = v.tx - v.x, dy = v.ty - v.y, d = Math.hypot(dx, dy);
+  v.moving = d > 2;
+  if (v.moving) {
+    const step = Math.min(d, v.speed * dt * (v.state === 'queue' ? 1.4 : 1));
+    v.x += dx / d * step; v.y += dy / d * step; v.ph += dt * 11;
+    return;
+  }
+  if (v.state === 'walk') {
+    if (v.goal && v.goal.ride) {
+      const r = v.goal.ride;
+      if (r.queue.length < QUEUE_MAX) { v.state = 'queue'; r.queue.push(v); }
+      else { v.say = '人好多…'; v.sayT = 1.5; stroll(v); }
+    } else if (v.goal && v.goal.stall) {
+      v.state = 'snack'; v.wait = rnd(1.5, 3.5); v.item = v.goal.stall.icon;
+      v.mood = Math.min(100, v.mood + 10); v.goal = null;
+    } else {
+      if (v.item && Math.random() < .25) v.item = null;
+      decide(v);
+    }
+  }
+}
+
+/* ---------- 煙火 ---------- */
+function launch(x = rnd(150, W - 150), y = rnd(80, 320)) {
+  rockets.push({ x, y: GROUND + 100, ty: y, color: pick(COLORS) });
+}
+function updateFireworks(dt) {
+  if (night && Math.random() < dt * .6) launch();
+  for (const r of rockets) {
+    r.y -= 520 * dt;
+    if (r.y <= r.ty) {
+      r.done = true;
+      const c2 = pick(COLORS);
+      for (let i = 0; i < 70; i++) {
+        const a = rnd(0, TAU), s = Math.sqrt(Math.random()) * 170;
+        sparks.push({ x: r.x, y: r.ty, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rnd(.9, 1.6), color: i % 3 ? r.color : c2 });
+      }
+    }
+  }
+  rockets = rockets.filter(r => !r.done);
+  for (const s of sparks) {
+    s.x += s.vx * dt; s.y += s.vy * dt;
+    s.vx *= 1 - dt * 1.4; s.vy = s.vy * (1 - dt * 1.4) + 70 * dt;
+    s.life -= dt;
+  }
+  sparks = sparks.filter(s => s.life > 0);
+}
+
+/* ---------- 繪圖工具 ---------- */
+function ell(x, y, rx, ry, color) { ctx.fillStyle = color; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, TAU); ctx.fill(); }
+function box(x, y, w, h, color, r = 0) { ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
+function line(color, w, ...p) {
+  ctx.strokeStyle = color; ctx.lineWidth = w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(p[0], p[1]);
+  for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);
+  ctx.stroke();
+}
+function poly(color, ...p) {
+  ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(p[0], p[1]);
+  for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);
+  ctx.closePath(); ctx.fill();
+}
+function text(t, x, y, size, color) {
+  ctx.font = `bold ${size}px "Microsoft JhengHei"`; ctx.textAlign = 'center'; ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+// 座位上的乘客（坐著、舉手歡呼）
+function rider(v, x, y, cheer) {
+  box(x - 5, y - 8, 10, 10, v.shirt, 3);
+  ell(x, y - 13, 5.5, 5.5, '#ffd7b0');
+  ell(x, y - 16, 5.5, 3, v.hair);
+  if (cheer) { line('#ffd7b0', 2.5, x - 4, y - 6, x - 10, y - 19); line('#ffd7b0', 2.5, x + 4, y - 6, x + 10, y - 19); }
+}
+
+/* ---------- 背景 ---------- */
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, GROUND);
+  g.addColorStop(0, '#5bbdf5'); g.addColorStop(1, '#cdeeff');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  if (dim > .01) {
+    ctx.globalAlpha = dim;
+    const n = ctx.createLinearGradient(0, 0, 0, GROUND);
+    n.addColorStop(0, '#0b0a2a'); n.addColorStop(1, '#3d2563');
+    ctx.fillStyle = n; ctx.fillRect(0, 0, W, H);
+    for (let i = 0; i < 90; i++) ell((i * 397) % W, (i * 173) % 430, 1.5, 1.5, `rgba(255,255,255,${.5 + Math.sin(time * 2 + i) * .4})`);
+    ell(1520, 60, 28, 28, '#fff3c4');
+    ctx.globalAlpha = 1;
+  }
+  ctx.globalAlpha = .85 * (1 - dim);
+  for (let i = 0; i < 4; i++) {
+    const x = (i * 460 + time * (8 + i * 2)) % (W + 240) - 120, y = 60 + (i % 3) * 55;
+    for (const [dx, dy, r] of [[0, 0, 30], [32, -12, 36], [68, 2, 28]]) ell(x + dx, y + dy, r, r * .75, '#fff');
+  }
+  ctx.globalAlpha = 1;
+}
+function drawGround() {
+  for (let x = 0; x < W + 100; x += 90) ell(x, GROUND + 10, 70, 45 + (x % 270) / 8, '#6bb356');
+  box(0, GROUND, W, H - GROUND, '#8fd06a');
+  box(0, 695, W, 200, '#e8d3a8');
+  for (let x = 0; x < W; x += 60) for (let y = 705; y < 890; y += 40) box(x + (y % 80 ? 30 : 0), y, 50, 30, '#dfc795', 5);
+  // 圍欄
+  for (let x = 10; x < W; x += 34) { box(x, 904, 8, 40, '#fff', 3); ell(x + 4, 902, 6, 6, COLORS[(x / 34 | 0) % 8]); }
+  box(0, 915, W, 6, '#fff');
+}
+
+function drawCoaster() {
+  // 支柱
+  for (let i = 0; i < track.length; i += 22) {
+    const p = track[i];
+    if (p.y < GROUND + 5) { line('#b9a6c9', 4, p.x, p.y, p.x, GROUND + 20); }
+  }
+  ctx.beginPath();
+  track.forEach(p => ctx.lineTo(p.x, p.y));
+  ctx.closePath();
+  ctx.strokeStyle = '#c62828'; ctx.lineWidth = 11; ctx.stroke();
+  ctx.strokeStyle = '#ffcdd2'; ctx.lineWidth = 3; ctx.setLineDash([6, 8]); ctx.stroke(); ctx.setLineDash([]);
+  // 車站
+  box(590, 520, 190, 16, '#6d4c41', 4);
+  line('#6d4c41', 6, 605, 520, 605, 465); line('#6d4c41', 6, 765, 520, 765, 465);
+  poly('#ff8f00', 585, 468, 685, 435, 785, 468);
+  const r = R.coaster;
+  for (let i = 0; i < 6; i++) {
+    const p = trackAt(trainS + 100 - i * 34);
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.a);
+    for (let k = 0; k < 2; k++) { const v = r.riders[i * 2 + k]; if (v) rider(v, -7 + k * 13, -14, r.state === 'run' && Math.sin(p.a) > .25); }
+    box(-15, -18, 30, 15, i === 0 ? '#ffd600' : '#1e88e5', 5);
+    ell(-9, -2, 4, 4, '#222'); ell(9, -2, 4, 4, '#222');
+    ctx.restore();
+  }
+}
+
+function drawWheel() {
+  const cx = 1390, cy = 410, rad = 165, r = R.wheel;
+  line('#78909c', 14, cx - 100, 660, cx, cy, cx + 100, 660);
+  ctx.strokeStyle = '#eceff1'; ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.arc(cx, cy, rad, 0, TAU); ctx.stroke();
+  ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(cx, cy, rad * .6, 0, TAU); ctx.stroke();
+  for (let i = 0; i < 12; i++) {
+    const a = wheelAngle + i / 12 * TAU, x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad;
+    line('#cfd8dc', 3, cx, cy, x, y);
+    const v = r.riders[i];
+    if (v) rider(v, x, y + 28, false);
+    box(x - 19, y + 18, 38, 22, COLORS[i % 8], 6);
+    poly(COLORS[i % 8], x - 22, y + 4, x, y - 7, x + 22, y + 4);
+    line('#546e7a', 2, x - 17, y + 3, x - 17, y + 20); line('#546e7a', 2, x + 17, y + 3, x + 17, y + 20);
+  }
+  ell(cx, cy, 20, 20, '#ec407a'); ell(cx, cy, 9, 9, '#ffee58');
+}
+
+function drawTower() {
+  const x = 150;
+  box(x - 14, 170, 28, 495, '#455a64', 4);
+  for (let y = 180; y < 650; y += 30) line('#90a4ae', 3, x - 12, y, x + 12, y + 28);
+  poly('#e53935', x - 34, 175, x, 130, x + 34, 175);
+  const cy = 630 - towerHeight() * 410, r = R.tower;
+  const dropping = r.state === 'run' && r.t > 6.4 && r.t < 7.6;
+  r.riders.forEach((v, i) => rider(v, x + (i < 4 ? -56 + i * 13 : 17 + (i - 4) * 13), cy, dropping));
+  box(x - 66, cy, 132, 18, '#ffb300', 8);
+  box(x - 50, 650, 100, 20, '#607d8b', 4);
+}
+
+function drawShip() {
+  const px = 860, py = 455, r = R.ship;
+  line('#8d6e63', 13, px - 105, 668, px, py, px + 105, 668);
+  ctx.save(); ctx.translate(px, py); ctx.rotate(shipAngle);
+  line('#bcaaa4', 6, -80, 150, 0, 0, 80, 150);
+  r.riders.forEach((v, i) => rider(v, -82 + i * 15, 150, Math.abs(shipAngle) > .55));
+  ctx.fillStyle = '#6d3b1f'; ctx.beginPath();
+  ctx.moveTo(-135, 125); ctx.quadraticCurveTo(-105, 160, -90, 148); ctx.lineTo(90, 148);
+  ctx.quadraticCurveTo(105, 160, 135, 125); ctx.quadraticCurveTo(80, 215, 0, 215); ctx.quadraticCurveTo(-80, 215, -135, 125);
+  ctx.fill();
+  line('#ffca28', 5, -92, 166, 92, 166);
+  text('☠', 0, 200, 26, '#fff');
+  ctx.restore();
+  ell(px, py, 13, 13, '#ffca28');
+}
+
+function drawCarousel() {
+  const cx = 430, base = 655, r = R.carousel;
+  ell(cx, base + 8, 150, 34, '#ad1457');
+  ell(cx, base, 150, 30, '#f8bbd0');
+  box(cx - 17, 520, 34, 135, '#ffd54f', 6);
+  const horses = Array.from({ length: 10 }, (_, i) => {
+    const a = carouselAngle + i / 10 * TAU;
+    return { i, x: cx + Math.cos(a) * 125, z: Math.sin(a), face: Math.sin(a) > 0 ? -1 : 1 };
+  }).sort((a, b) => a.z - b.z);
+  for (const h of horses) {
+    const y = base - 36 + h.z * 20 + Math.sin(time * 3 + h.i * 1.9) * (r.state === 'run' ? 11 : 0);
+    line('#ffca28', 4, h.x, 525, h.x, base + h.z * 24);
+    ctx.save(); ctx.translate(h.x, y); ctx.scale(h.face, 1);
+    const c = ['#fff', '#ffcc80', '#b39ddb', '#80deea'][h.i % 4];
+    line(c, 5, -12, 5, -17, 22); line(c, 5, 10, 5, 17, 20);
+    ell(0, 2, 20, 10, c); line(c, 9, 13, 0, 20, -13); ell(23, -14, 9, 6, c);
+    line('#ec407a', 4, 15, -17, 9, -3); line('#ec407a', 4, -19, 0, -28, 10);
+    ell(25, -16, 1.5, 1.5, '#222');
+    const v = r.riders[h.i];
+    if (v) rider(v, -1, -3, false);
+    ctx.restore();
+  }
+  // 屋頂
+  for (let i = 0; i < 10; i++) poly(i % 2 ? '#fff' : '#e53935', cx, 458, cx - 160 + i * 32, 528, cx - 128 + i * 32, 528);
+  for (let i = 0; i < 10; i++) ell(cx - 144 + i * 32, 528, 16, 10, i % 2 ? '#fff' : '#e53935');
+  line('#6d4c41', 3, cx, 458, cx, 432);
+  poly('#ffca28', cx, 432, cx + 30, 440 + Math.sin(time * 5) * 3, cx, 449);
+}
+
+function drawBumper() {
+  const r = R.bumper;
+  box(985, 570, 230, 118, '#37474f', 18);
+  box(993, 578, 214, 102, '#78909c', 14);
+  bumpers.slice().sort((a, b) => a.y - b.y).forEach(b => {
+    const v = r.riders[bumpers.indexOf(b)];
+    ell(b.x, b.y + 5, 20, 11, '#212121');
+    ell(b.x, b.y, 17, 10, b.color);
+    if (v) rider(v, b.x, b.y, false);
+    line('#cfd8dc', 2, b.x - 12, b.y - 4, b.x - 12, b.y - 30);
+    ell(b.x - 12, b.y - 30, 2.5, 2.5, '#ffee58');
+  });
+  line('#455a64', 7, 990, 640, 990, 535); line('#455a64', 7, 1210, 640, 1210, 535);
+  for (let i = 0; i < 8; i++) poly(i % 2 ? '#ffee58' : '#1e88e5', 978 + i * 30.5, 525, 1008.5 + i * 30.5, 525, 993 + i * 30.5, 548);
+  box(978, 510, 244, 17, '#1565c0', 6);
+}
+
+function drawSigns() {
+  for (const r of rides) {
+    box(r.ex - 66, 667, 132, 27, '#5e2a7e', 8);
+    text(`${r.name} ${r.state === 'run' ? '▶' : r.riders.length + '/' + r.cap}`, r.ex, 686, 16, '#fff');
+    // 排隊紅龍柱
+    line('#e53935', 2.5, r.ex - 64, 753, r.ex + 62, 753);
+    for (const dx of [-64, 62]) { line('#8d6e63', 4, r.ex + dx, 746, r.ex + dx, 766); ell(r.ex + dx, 745, 4, 4, '#ffca28'); }
+    if (r === selected) {
+      ctx.strokeStyle = '#ffee58'; ctx.lineWidth = 4; ctx.setLineDash([12, 9]); ctx.lineDashOffset = -time * 25;
+      ctx.strokeRect(...r.hit); ctx.setLineDash([]);
+    }
+  }
+}
+function drawStall(s, i) {
+  box(s.x - 55, 872, 110, 46, ['#ffcc80', '#b3e5fc', '#f8bbd0'][i], 6);
+  line('#8d6e63', 4, s.x - 50, 874, s.x - 50, 835); line('#8d6e63', 4, s.x + 50, 874, s.x + 50, 835);
+  for (let k = 0; k < 6; k++) poly(k % 2 ? '#fff' : ['#e53935', '#0288d1', '#ec407a'][i], s.x - 63 + k * 21, 822, s.x - 42 + k * 21, 822, s.x - 39 + k * 21, 843, s.x - 66 + k * 21, 843);
+  text(`${s.icon} ${s.name}`, s.x, 901, 17, '#4e342e');
+}
+function drawVisitor(v) {
+  const k = v.k * 1.15, sw = v.moving && v.state !== 'snack' ? Math.sin(v.ph) * 5 : 0;
+  ctx.save(); ctx.translate(v.x, v.y); ctx.scale(k, k);
+  ell(0, 1, 10, 3.5, 'rgba(0,0,0,.2)');
+  line('#37474f', 3.5, -3, -10, -3 + sw, 0); line('#37474f', 3.5, 3, -10, 3 - sw, 0);
+  box(-7, -25, 14, 17, v.shirt, 5);
+  ell(0, -31, 7, 7, '#ffd7b0');
+  ell(0, -35, 7.5, 4, v.hair);
+  ell(-2.5, -30, 1.1, 1.1, '#222'); ell(2.5, -30, 1.1, 1.1, '#222');
+  if (v.item === '🎈') {
+    const bx = 13 + Math.sin(time * 2 + v.ph) * 3;
+    line('#666', 1, 6, -17, bx, -45); ell(bx, -54, 8, 10, v.balloon);
+  } else if (v.item) { ctx.font = '12px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(v.item, 11, -14); }
+  if (v === selected) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(0, 0, 15, 6, 0, 0, TAU); ctx.stroke(); }
+  ctx.restore();
+}
+function drawBubble(v) {
+  if (v.sayT <= 0 || v.state === 'ride') return;
+  ctx.font = 'bold 16px "Microsoft JhengHei"';
+  const w = ctx.measureText(v.say).width + 14, y = v.y - 62;
+  box(v.x - w / 2, y - 18, w, 25, '#fff', 10);
+  text(v.say, v.x, y, 16, '#4a148c');
+}
+
+function drawLights() {
+  ctx.globalCompositeOperation = 'lighter';
+  const bulb = (x, y, i, size = 4) => {
+    const c = COLORS[(i + Math.floor(time * 4)) % 8];
+    ctx.globalAlpha = dim * .25; ell(x, y, size * 3, size * 3, c);
+    ctx.globalAlpha = dim; ell(x, y, size, size, c);
+  };
+  for (let i = 0; i < 36; i++) { const a = wheelAngle + i / 36 * TAU; bulb(1390 + Math.cos(a) * 165, 410 + Math.sin(a) * 165, i); }
+  for (let i = 0; i < 12; i++) { const a = wheelAngle + i / 12 * TAU; bulb(1390 + Math.cos(a) * 90, 410 + Math.sin(a) * 90, i + 3, 3); }
+  for (let i = 0; i < track.length; i += 12) bulb(track[i].x, track[i].y, i / 12 | 0, 2.5);
+  for (let i = 0; i <= 10; i++) bulb(270 + i * 32, 534, i);
+  for (let y = 190, i = 0; y < 645; y += 38, i++) bulb(150, y, i);
+  for (let i = 0; i <= 8; i++) bulb(980 + i * 30, 518, i, 3.5);
+  for (const s of [-1, 1]) for (let i = 1; i < 6; i++) bulb(860 + s * i * 17.5, 455 + i * 35.5, i, 3);
+  for (let x = 20, i = 0; x < W; x += 55, i++) bulb(x, 755 + Math.sin(x / 90) * 3 + 150, i, 3);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+
+function draw() {
+  drawSky();
+  drawGround();
+  drawCoaster();
+  drawTower();
+  drawCarousel();
+  drawShip();
+  drawBumper();
+  drawWheel();
+  drawSigns();
+  const stallY = 880;
+  const walkers = visitors.filter(v => v.state !== 'ride').sort((a, b) => a.y - b.y);
+  walkers.filter(v => v.y < stallY - 25).forEach(drawVisitor);
+  STALLS.forEach(drawStall);
+  walkers.filter(v => v.y >= stallY - 25).forEach(drawVisitor);
+
+  if (dim > .01) {
+    ctx.fillStyle = `rgba(15,8,45,${dim * .5})`; ctx.fillRect(0, GROUND - 40, W, H - GROUND + 40);
+    drawLights();
+  }
+  walkers.forEach(drawBubble);
+  for (const r of rockets) line('#fff3c4', 3, r.x, r.y, r.x, r.y + 18);
+  for (const s of sparks) { ctx.globalAlpha = Math.min(1, s.life); ell(s.x, s.y, 3, 3, s.color); }
+  ctx.globalAlpha = 1;
+}
+
+function showInfo() {
+  const el = $('info');
+  if (selected && !rides.includes(selected) && !visitors.includes(selected)) selected = null;
+  el.style.display = selected ? 'block' : 'none';
+  if (!selected) return;
+  const s = selected;
+  let html;
+  if (rides.includes(s)) {
+    html = `<b>${s.icon} ${s.name}</b><br>狀態：${s.state === 'run' ? '運轉中' : '上客中'}<br>乘客：${s.riders.length} / ${s.cap}<br>排隊：${s.queue.length} 人<br>累計：${s.served} 人次`;
+    $('go').style.display = s.state === 'load' && s.riders.length ? '' : 'none';
+  } else {
+    const doing = s.state === 'ride' ? `正在玩${s.ride.name}` : s.state === 'queue' ? `排隊等${s.goal.ride.name}` : s.state === 'snack' ? '買東西中' : s.goal && s.goal.ride ? `走向${s.goal.ride.name}` : '到處逛逛';
+    html = `<b>🧒 ${s.name}</b><br>現在：${doing}<br>開心指數：${s.mood} %`;
+    $('go').style.display = 'none';
+  }
+  if ($('infoText').innerHTML !== html) $('infoText').innerHTML = html;
+}
+
+function update(dt) {
+  time += dt;
+  rides.forEach(r => updateRide(r, dt));
+  visitors.forEach(v => updateVisitor(v, dt));
+  updateFireworks(dt);
+}
+
+/* ---------- 操作 ---------- */
+let scale = 1, offX = 0, offY = 0;
+function resize() {
+  const w = innerWidth || W, h = innerHeight || H;
+  cv.width = w * devicePixelRatio; cv.height = h * devicePixelRatio;
+  const side = w > 900 ? 235 : 0;
+  scale = Math.min((w - side) / W, h / H); offX = side + (w - side - W * scale) / 2; offY = (h - H * scale) / 2;
+}
+addEventListener('resize', resize);
+
+function tap(x, y) {
+  let hit = null, best = 26;
+  for (const v of visitors) {
+    if (v.state === 'ride') continue;
+    const d = Math.hypot(v.x - x, v.y - 18 - y);
+    if (d < best) { best = d; hit = v; }
+  }
+  if (hit) { selected = hit; hit.say = pick(['嗨！', '今天好開心', '想吃爆米花', '腳好痠']); hit.sayT = 2; return; }
+  const inside = rides.filter(r => x > r.hit[0] && x < r.hit[0] + r.hit[2] && y > r.hit[1] && y < r.hit[1] + r.hit[3])
+    .sort((a, b) => a.hit[2] * a.hit[3] - b.hit[2] * b.hit[3]);
+  selected = inside[0] || null;
+  if (!selected && y < GROUND) launch(x, y);
+}
+cv.addEventListener('pointerdown', e => tap((e.clientX - offX) / scale, (e.clientY - offY) / scale));
+
+function syncVisitors() {
+  const n = +$('sV').value;
+  while (visitors.length < n) visitors.push(newVisitor(time > 1));
+  // 減少人數時，只讓沒在排隊或搭乘的人離開
+  for (let i = visitors.length - 1; i >= 0 && visitors.length > n; i--)
+    if (visitors[i].state === 'walk' || visitors[i].state === 'snack') visitors.splice(i, 1);
+  for (const r of rides) while (visitors.length > n && r.queue.length) visitors.splice(visitors.indexOf(r.queue.pop()), 1);
+  $('nV').textContent = visitors.length;
+}
+$('sV').oninput = syncVisitors;
+$('night').onclick = () => { night = !night; $('night').textContent = night ? '☀️ 日場' : '🌙 夜場'; };
+$('fire').onclick = () => { for (let i = 0; i < 5; i++) launch(rnd(150, W - 150), rnd(70, 340)); };
+$('fast').onclick = () => { speed = speed === 1 ? 3 : 1; $('fast').classList.toggle('on', speed > 1); };
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? '▶ 繼續' : '⏸ 暫停'; };
+$('go').onclick = () => { if (selected && selected.state === 'load' && selected.riders.length) startRide(selected); };
+$('fold').onclick = () => {
+  const hidden = $('body').style.display === 'none';
+  $('body').style.display = hidden ? '' : 'none';
+  $('fold').textContent = hidden ? '－' : '＋';
+};
+
+resize();
+syncVisitors();
+for (let i = 0; i < 600; i++) update(.05);     // 開場就有人在排隊
+
+let last = performance.now();
+function frame(now) {
+  const dt = clamp((now - last) / 1000, 0, .05);
+  last = now;
+  dim += ((night ? 1 : 0) - dim) * Math.min(1, dt * 1.8);
+  if (!paused) for (let i = 0; i < speed; i++) update(dt);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#1b1740'; ctx.fillRect(0, 0, cv.width, cv.height);
+  const k = devicePixelRatio;
+  ctx.setTransform(k * scale, 0, 0, k * scale, offX * k, offY * k);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  draw();
+  ctx.restore();
+  showInfo();
+  $('rides').textContent = total;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
